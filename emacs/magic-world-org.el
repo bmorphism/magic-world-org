@@ -379,60 +379,6 @@ With prefix argument FORCE-PROMPT, always prompt for model/spice/task."
   "Face for checked-off checkbox items."
   :group 'magic-world-org)
 
-(defface magic-world-org-divider-personal
-  '((((class color) (min-colors 256)) :foreground "#ff79c6" :weight bold)
-    (t :foreground "magenta" :weight bold))
-  "Face for Personal group divider."
-  :group 'magic-world-org)
-
-(defface magic-world-org-divider-basin
-  '((((class color) (min-colors 256)) :foreground "#50fa7b" :weight bold)
-    (t :foreground "green" :weight bold))
-  "Face for Basin & Warehouse group divider."
-  :group 'magic-world-org)
-
-(defface magic-world-org-divider-learning
-  '((((class color) (min-colors 256)) :foreground "#8be9fd" :weight bold)
-    (t :foreground "cyan" :weight bold))
-  "Face for Learning & Research group divider."
-  :group 'magic-world-org)
-
-(defface magic-world-org-divider-face
-  '((((class color) (min-colors 256)) :foreground "#f1fa8c" :weight bold)
-    (t :foreground "yellow" :weight bold))
-  "Face for other group divider headings."
-  :group 'magic-world-org)
-
-(defvar magic-world-org--divider-overlays nil
-  "List of overlays for group dividers.")
-(make-variable-buffer-local 'magic-world-org--divider-overlays)
-
-(defvar magic-world-org--divider-faces
-  '(("Personal"  . magic-world-org-divider-personal)
-    ("Basin"     . magic-world-org-divider-basin)
-    ("Learning"  . magic-world-org-divider-learning))
-  "Alist mapping divider substring to face.")
-
-(defun magic-world-org--apply-divider-overlays ()
-  "Add colored before-string markers to divider headings."
-  (mapc #'delete-overlay magic-world-org--divider-overlays)
-  (setq magic-world-org--divider-overlays nil)
-  (save-excursion
-    (goto-char (point-min))
-    (while (re-search-forward "^\\(\\*+ ───.*\\)$" nil t)
-      (let* ((beg (line-beginning-position))
-             (text (match-string 1))
-             (face (or (cdr (cl-assoc-if
-                             (lambda (k) (string-match-p k text))
-                             magic-world-org--divider-faces))
-                       'magic-world-org-divider-face))
-             (bar (propertize "████████████████████████████████████████\n"
-                              'face face))
-             (ov (make-overlay beg beg)))
-        (overlay-put ov 'before-string bar)
-        (overlay-put ov 'magic-world-divider t)
-        (push ov magic-world-org--divider-overlays)))))
-
 (defun magic-world-org--fontify-checkboxes ()
   "Add font-lock rules to strike through checked checkbox items."
   (font-lock-add-keywords nil
@@ -441,9 +387,7 @@ With prefix argument FORCE-PROMPT, always prompt for model/spice/task."
 
 (defun magic-world-org--setup ()
   "Set up magic-world features in Org buffers."
-  (magic-world-org--fontify-checkboxes)
-  (magic-world-org--apply-divider-overlays)
-  (add-hook 'after-save-hook #'magic-world-org--apply-divider-overlays nil t))
+  (magic-world-org--fontify-checkboxes))
 
 (add-hook 'org-mode-hook #'magic-world-org--setup)
 
