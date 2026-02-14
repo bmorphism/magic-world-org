@@ -391,10 +391,13 @@ With prefix argument FORCE-PROMPT, always prompt for model/spice/task."
     'append))
 
 (defun magic-world-org--fontify-dividers ()
-  "Add font-lock rules for group divider headings."
-  (font-lock-add-keywords nil
-    '(("^\\*+ ───.*$" 0 'magic-world-org-divider-face t))
-    'append))
+  "Fontify group divider headings after org's own fontification."
+  (add-hook 'org-font-lock-hook #'magic-world-org--apply-divider-faces nil t))
+
+(defun magic-world-org--apply-divider-faces (limit)
+  "Apply divider face to lines matching * ─── between point and LIMIT."
+  (while (re-search-forward "^\\*+ ───.*$" limit t)
+    (put-text-property (match-beginning 0) (match-end 0) 'face 'magic-world-org-divider-face)))
 
 (defun magic-world-org--setup ()
   "Set up magic-world features in Org buffers."
