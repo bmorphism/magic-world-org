@@ -374,26 +374,22 @@ With prefix argument FORCE-PROMPT, always prompt for model/spice/task."
       (magic-world-org--insert-checklist steps))
     (save-buffer)))
 
-(defun magic-world-org-toggle-or-return ()
-  "Toggle Org checkbox if point is on the checkbox marker, otherwise `org-return'."
-  (interactive)
-  (if (and (org-at-item-checkbox-p)
-           (save-excursion
-             (beginning-of-line)
-             (looking-at "^[ \t]*- \\[[ X-]\\]"))
-           (<= (current-column)
-               (save-excursion
-                 (beginning-of-line)
-                 (search-forward "]" (line-end-position) t)
-                 (current-column))))
-      (org-toggle-checkbox)
-    (org-return)))
+(defface magic-world-org-done-face
+  '((t :strike-through t :foreground "gray50"))
+  "Face for checked-off checkbox items."
+  :group 'magic-world-org)
 
-(defun magic-world-org--bind-keys ()
-  "Set up magic-world keybindings in Org buffers."
-  (local-set-key (kbd "RET") #'magic-world-org-toggle-or-return))
+(defun magic-world-org--fontify-checkboxes ()
+  "Add font-lock rules to strike through checked checkbox items."
+  (font-lock-add-keywords nil
+    '(("^[ \t]*- \\[X\\] \\(.*\\)$" 1 'magic-world-org-done-face t))
+    'append))
 
-(add-hook 'org-mode-hook #'magic-world-org--bind-keys)
+(defun magic-world-org--setup ()
+  "Set up magic-world features in Org buffers."
+  (magic-world-org--fontify-checkboxes))
+
+(add-hook 'org-mode-hook #'magic-world-org--setup)
 
 (provide 'magic-world-org)
 ;;; magic-world-org.el ends here
