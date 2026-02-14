@@ -414,7 +414,7 @@ With prefix argument FORCE-PROMPT, always prompt for model/spice/task."
   "Alist mapping divider substring to face.")
 
 (defun magic-world-org--apply-divider-overlays ()
-  "Apply overlays to all divider headings so they can't be overridden."
+  "Apply overlays to all divider headings, removing org's face first."
   (mapc #'delete-overlay magic-world-org--divider-overlays)
   (setq magic-world-org--divider-overlays nil)
   (save-excursion
@@ -428,7 +428,9 @@ With prefix argument FORCE-PROMPT, always prompt for model/spice/task."
                              magic-world-org--divider-faces))
                        'magic-world-org-divider-face))
              (ov (make-overlay beg end)))
+        (remove-text-properties beg end '(face nil font-lock-face nil))
         (overlay-put ov 'face face)
+        (overlay-put ov 'priority 99)
         (overlay-put ov 'magic-world-divider t)
         (push ov magic-world-org--divider-overlays)))))
 
@@ -442,7 +444,9 @@ With prefix argument FORCE-PROMPT, always prompt for model/spice/task."
   "Set up magic-world features in Org buffers."
   (magic-world-org--fontify-checkboxes)
   (magic-world-org--apply-divider-overlays)
-  (add-hook 'after-save-hook #'magic-world-org--apply-divider-overlays nil t))
+  (add-hook 'after-save-hook #'magic-world-org--apply-divider-overlays nil t)
+  (add-hook 'font-lock-after-fontify-functions
+            (lambda (&rest _) (magic-world-org--apply-divider-overlays)) nil t))
 
 (add-hook 'org-mode-hook #'magic-world-org--setup)
 
