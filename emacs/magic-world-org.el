@@ -379,15 +379,27 @@ With prefix argument FORCE-PROMPT, always prompt for model/spice/task."
   "Face for checked-off checkbox items."
   :group 'magic-world-org)
 
+(defface magic-world-org-divider-face
+  '((t :foreground "gold" :weight bold :height 1.3 :underline t))
+  "Face for group divider headings (lines starting with * ───)."
+  :group 'magic-world-org)
+
 (defun magic-world-org--fontify-checkboxes ()
   "Add font-lock rules to strike through checked checkbox items."
   (font-lock-add-keywords nil
     '(("^[ \t]*- \\[X\\] \\(.*\\)$" 1 'magic-world-org-done-face t))
     'append))
 
+(defun magic-world-org--fontify-dividers ()
+  "Add font-lock rules for group divider headings."
+  (font-lock-add-keywords nil
+    '(("^\\*+ ───.*$" 0 'magic-world-org-divider-face t))
+    'append))
+
 (defun magic-world-org--setup ()
   "Set up magic-world features in Org buffers."
-  (magic-world-org--fontify-checkboxes))
+  (magic-world-org--fontify-checkboxes)
+  (magic-world-org--fontify-dividers))
 
 (add-hook 'org-mode-hook #'magic-world-org--setup)
 
