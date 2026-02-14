@@ -389,8 +389,11 @@ With prefix argument FORCE-PROMPT, always prompt for model/spice/task."
       (org-toggle-checkbox)
     (org-return)))
 
-(with-eval-after-load 'org
-  (define-key org-mode-map (kbd "RET") #'magic-world-org-toggle-or-return))
+(defun magic-world-org--bind-keys ()
+  "Set up magic-world keybindings in Org buffers."
+  (local-set-key (kbd "RET") #'magic-world-org-toggle-or-return))
+
+(add-hook 'org-mode-hook #'magic-world-org--bind-keys)
 
 (provide 'magic-world-org)
 ;;; magic-world-org.el ends here
