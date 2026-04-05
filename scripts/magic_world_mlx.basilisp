@@ -1,0 +1,399 @@
+#!/usr/bin/env basilisp
+
+(ns magic-world-org.scripts.magic-world-mlx
+  (:require [clojure.string :as str]))
+
+;; Strip PYTHONPATH early to avoid nix/flox shadowing our runtime environment.
+(import [os]
+        [sys]
+        [re]
+        [argparse]
+        [json]
+        [pathlib Path])
+
+(def HF-CACHE-DEFAULT (/.expanduser (/.join (Path.home) ".cache" "huggingface" "hub")))
+
+(def _pp (os.environ.pop "PYTHONPATH" nil))
+(when _pp
+  (setv _venv (sys.prefix))
+  (setv sys.path (list-comp p
+                            [p sys.path]
+                            (or (.startswith p _venv)
+                                (= p "")
+                                (and (not (.contains p "site-packages"))
+                                     (.startswith p (sys.base_prefix)))))))
+
+(defn _guess-cached-mlx-community-models [cache-root]
+  "Return cached mlx-community model names from HF hub layout."
+  (if (not (os.path.exists cache-root))
+    []
+    (let [out []
+          dir (pathlib.Path cache-root)]
+      (for [p (dir.glob "models--mlx-community--*")]
+        (setv name (.replace (.removeprefix p.name "models--") "--" "/" 1))
+        (.append out name))
+      (sorted out))))
+
+(defn _spice-to-guidance [spice]
+  (get {1 (str
+          "This is a straightforward task. Give 3-5 concrete steps.\n"
+          "Keep it simple — only the essential actions.\n")
+       2 (str
+          "This task needs some thought. Give 5-8 concrete steps.\n"
+          "Think about what might be missed and include preparation steps.\n")
+       3 (str
+          "This task feels moderately hard. Give 8-12 concrete steps.\n"
+          "Think carefully about ordering, dependencies, and potential blockers.\n"
+          "Break any ambiguous step into its real sub-actions.\n")
+       4 (str
+          "This task feels hard and stressful. Give 12-18 concrete steps.\n"
+          "Think deeply about what makes this overwhelming and break those parts down.\n"
+          "Include sub-steps for anything that isn't immediately obvious how to do.\n"
+          "Consider edge cases, preparation, and follow-up actions.\n")
+       5 (str
+          "This task feels extremely overwhelming. Give 18-28 concrete steps.\n"
+          "Break everything into the smallest possible atomic actions.\n"
+          "Assume the user needs every implicit step spelled out.\n"
+          "Include sub-steps liberally. Think about what could go wrong at each stage.\n"
+          "Consider research, preparation, execution, verification, and cleanup phases.\n")}
+       spice))
+
+(defn _extract-first-json-object [text]
+  "Best-effort extractor: first {...} JSON object in model output."
+  (if (.contains text "ENDJSON")
+    (let [before (.split text "ENDJSON" 1)
+          start (.find (get before 0) "{")
+          end (.rfind (get before 0) "}")]
+      (if (and (>= start 0) (> end start))
+        (.strip (text[start : (+ end 1)])
+        (raise (ValueError "ENDJSON found but no JSON object."))))
+
+    (let [m (re.search r"```json\s*(\{.*?\})\s*```" text re.DOTALL re.IGNORECASE)]
+      (if m
+        (.strip (m.group 1))
+
+        (let [start (.find text "{")]
+          (if (< start 0)
+            (raise (ValueError "No JSON object found in model output."))
+            (let [depth 0
+                  n (len text)
+                  i0 nil
+                  i 0]
+              (while (< i n)
+                (let [c (get text i)]
+                  (cond
+                   (= c "{") (setv depth (+ depth 1))
+                   (= c "}") (do
+                                 (setv depth (- depth 1))
+                                 (when (= depth 0)
+                                   (setv i0 i)
+                                   (break)))
+                   :else nil))
+                (setv i (+ i 1)))
+              (if (and i0 (>= i0 0))
+                (.strip (text[start : (+ i0 1)]))
+                (let [fragment (_repair-json (.substring text start))
+                      repaired fragment]
+                  (if (.startswith repaired "{")
+                    repaired
+                    (raise (ValueError "Unbalanced JSON braces in model output."))))))))))))
+
+(defn _repair-json [text]
+  "Try to fix common JSON issues from LLM output."
+  (setv text (re.sub r",\s*$" "" (.rstrip text)))
+  (setv text (re.sub r'"\s*\n?\s*"(?=[a-z_])' "\", \"" text))
+  (setv text (re.sub r"}\s*\n?\s*{" "}, {" text))
+
+  (setv stack []
+        in-string False
+        escape False)
+  (for [c text]
+    (if escape
+      (setv escape False)
+      (do
+        (cond
+         (= c "\\") (setv escape True)
+         (= c '"') (setv in-string (not in-string))
+         in-string nil
+         (= c "{") (.append stack "{")
+         (= c "[") (.append stack "[")
+         (= c "}") (when (and (not (empty? stack)) (= (last stack) "{"))
+                          (.pop stack))
+         (= c "]") (when (and (not (empty? stack)) (= (last stack) "["))
+                          (.pop stack))
+         :else nil))))
+
+  (for [opener (reversed stack)]
+    (setv text (+ text (if (= opener "[") "]" "}"))))
+
+  text)
+
+(defn _parse-freetext [text]
+  "Last-resort parser: numbered/bulleted lines -> step list."
+  (setv lines (.splitlines (.strip text)))
+  (setv title "")
+  (setv steps [])
+  (for [line lines]
+    (setv line (.strip line))
+    (if (not line) (continue))
+    (let [m (re.match r"^(?:\d+[.)]\s*|[-*•]\s*(?:\[.\]\s*)?)(.*)" line)]
+      (if m
+        (let [step-text (.strip (m.group 1))]
+          (when step-text
+            (.append steps {"text" step-text "substeps" nil})))
+        (if (and (not steps) (= title ""))
+          (setv title (re.sub r"^#+\s*" "" line))
+          nil))))
+  (if (empty? steps)
+    (raise (ValueError "No steps found in model output."))
+    (if (= title "")
+      (setv title (get (get steps 0) "text"))
+      nil))
+  {"title" title "steps" steps})
+
+(defn _validate-plan [obj]
+  (when (not (isinstance obj dict))
+    (raise (ValueError "Plan JSON must be an object.")))
+  (setv steps (get obj "steps"))
+  (when (or (not (isinstance steps list)) (empty? steps))
+    (raise (ValueError "Plan JSON must contain non-empty 'steps' array.")))
+  (setv real-steps [])
+  (for [s steps]
+    (when (and (isinstance s dict)
+               (isinstance (get s "text") str))
+      (let [txt (str.strip (get s "text"))]
+        (when (not (or (= txt "")
+                       (= txt "...")
+                       (= txt "…")
+                       (= txt "TBD")
+                       (= txt "TODO")))
+          (.append real-steps s)))))
+  (when (empty? real-steps)
+    (raise (ValueError "All steps are empty or placeholders.")))
+  (assoc obj "steps" real-steps)
+  obj)
+
+(defn _build-messages [task cfg]
+  (setv guidance (_spice-to-guidance (get cfg :spice)))
+  (setv system (str
+                "You are Magic World, an ADHD-friendly task breakdown tool.\n"
+                "You MUST respond with ONLY a JSON object — no prose, no markdown, no lists.\n"
+                "Schema: {\"title\": \"...\", \"steps\": [{\"text\": \"...\", \"substeps\": null}]}\n"
+                "After the JSON, output ENDJSON on its own line.\n\n"
+                "Voice rules:\n"
+                "- Be CONCISE. Every step is max ~10 words. Walls of text cause shutdown.\n"
+                "- Assume the user does NOT write code by hand — prefer CLI tools, generators,\n"
+                "  templates, and automation over manual editing.\n"
+                "- Still break things down thoroughly — many small steps, not few big ones.\n"
+                "- Start each step with a verb. No filler words.\n"
+                "- When suggesting a tool, ALWAYS give an alternative: 'using X or Y'. Never just one.\n"
+                "- NEVER: 'consider', 'ensure', 'review', 'plan', 'finalize', 'research options',\n"
+                "  'write tests', 'test the', 'demo', 'verify', 'validate', 'double-check',\n"
+                "  'audit', 'document'."))
+  (setv user-parts [
+                  f"{guidance}\n"
+                  ])
+  (when (get cfg :context)
+    (.extend user-parts [(str
+                          "\nExisting breakdowns (match this style):\n"
+                          (.strip (get cfg :context))
+                          "\n")]))
+  (.extend user-parts [(str
+                       "\nExample output:\n"
+                       "{\"title\": \"Deploy app\", \"steps\": ["
+                       "{\"text\": \"Build image with docker build or podman\", \"substeps\": null}, "
+                       "{\"text\": \"Push to registry with docker push or crane\", \"substeps\": null}, "
+                       "{\"text\": \"Apply manifest with kubectl or helm\", \"substeps\": null}"
+                       "]}\nENDJSON\n\n"
+                       f"Task: {(str.strip task)}\n")])
+  [{"role" "system" "content" system}
+   {"role" "user" "content" (str.join "" user-parts)}])
+
+(defn _generate-plan [task cfg]
+  (import [mlx_lm load stream_generate]
+          [mlx_lm.sample_utils make_sampler])
+
+  (setv (model tokenizer) (load (get cfg :model)))
+
+  (defn _mk-prompt [prefill]
+    (setv messages (_build-messages task cfg))
+    (when prefill (.append messages {"role" "assistant" "content" prefill}))
+    (if (hasattr tokenizer "apply_chat_template")
+      (let [res (tokenizer.apply_chat_template messages
+                                               :add-generation-prompt (not prefill)
+                                               :tokenize False)]
+        (if (isinstance res str) res (tokenizer.decode res)))
+      (let [text (str.join "\n\n" (list-comp m["content"] [m messages]))]
+        (if prefill
+          (str text "\n" prefill)
+          text))))
+
+  (defn _mk-sampler [temp top-p]
+    (make_sampler :temp temp :top_p top-p))
+
+  (defn _run-once [temp top-p prefill]
+    (setv prompt (_mk-prompt prefill))
+    (setv sampler (_mk-sampler temp top-p))
+    (setv gen-kwargs {"sampler" sampler})
+    (when (not (is (get cfg :seed) nil))
+      (assoc gen-kwargs "seed" (get cfg :seed)))
+    (setv parts [])
+    (when prefill (.append parts prefill))
+    (setv seen-lbrace (and prefill ("{" in prefill)))
+    (for [r (stream_generate model tokenizer prompt :max_tokens (get cfg :max-tokens) **gen-kwargs)]
+      (setv txt r.text)
+      (.append parts txt)
+      (when (and (not seen-lbrace) ("{" in txt))
+        (setv seen-lbrace True))
+      (setv tail (str.join "" (tail parts 12)))
+      (when (and seen-lbrace (or ("ENDJSON" in txt) ("\nENDJSON" in tail)))
+        (break)))
+    (str.join "" parts))
+
+  (defn _parse [text]
+    (setv json-str (_extract-first-json-object text))
+    (try
+      (setv obj (json.loads json-str))
+      (catch [e JSONDecodeError]
+        (setv fixed (re.sub r",\s*([}\]])" r"\1" json-str))
+        (setv fixed (_repair-json fixed))
+        (setv obj (json.loads fixed))))
+    (_validate-plan obj))
+
+  (setv text (_run-once (get cfg :temp) (get cfg :top-p) nil))
+  (try
+    (_parse text)
+    (catch [e Exception]
+      (setv fix-messages [
+                          {"role" "system" "content" "You are a JSON repair tool. The previous attempt to produce valid JSON failed.\n"
+                           "You will receive the broken output and the error, then respond with ONLY corrected JSON.\n"
+                           "Schema: {\"title\": \"...\", \"steps\": [{\"text\": \"...\", \"substeps\": null}]}\n"
+                           "After the JSON, output ENDJSON on its own line."}
+                          {"role" "user" "content" (str
+                            "Error: " (type e).__name__ ": " (str e) "\n\n"
+                            "Broken output:\n" (str.strip text) "\n\n"
+                            "Fix this into valid JSON matching the schema. "
+                            "You can validate with: python3 -c \"import json,sys; d=json.loads(sys.stdin.read()); "
+                            "assert 'steps' in d and isinstance(d['steps'],list), 'bad schema'\"") }]])
+      (setv fix-prompt
+            (if (hasattr tokenizer "apply_chat_template")
+              (let [fp (tokenizer.apply_chat_template fix-messages :add-generation-prompt True :tokenize False)]
+                (if (isinstance fp str) fp (tokenizer.decode fp)))
+              (str.join "\n\n" (list-comp m["content"] [m fix-messages]))))
+      (setv text2
+            (let [sampler (_mk-sampler 0.0 1.0)
+                  gen-kwargs {"sampler" sampler}
+                  parts2 []]
+              (when (not (is (get cfg :seed) nil))
+                (assoc gen-kwargs "seed" (get cfg :seed)))
+              (setv seen-lbrace False)
+              (for [r (stream_generate model tokenizer fix-prompt :max_tokens (get cfg :max-tokens) **gen-kwargs)]
+                (setv txt2 r.text)
+                (.append parts2 txt2)
+                (when (and (not seen-lbrace) ("{" in txt2)) (setv seen-lbrace True))
+                (setv tail2 (str.join "" (tail parts2 12)))
+                (when (and seen-lbrace (or ("ENDJSON" in txt2) ("\nENDJSON" in tail2)))
+                  (break)))
+              (str.join "" parts2)))
+      (try
+        (_parse text2)
+        (catch [e2 Exception]
+          (try
+            (_parse-freetext text2)
+            (catch [_ Exception]
+              (try
+                (_parse-freetext text)
+                (catch [e-final Exception]
+                  (sys.stderr.write "Failed to parse model output.\n")
+                  (sys.stderr.write (str "Original error: " (type e).__name__ ": " (str e) "\n"))
+                  (sys.stderr.write "Raw output (attempt 1):\n")
+                  (sys.stderr.write (.strip text) )
+                  (sys.stderr.write "\nRaw output (attempt 2 / fix):\n")
+                  (sys.stderr.write (.strip text2))
+                  (sys.stderr.write "\n")
+                  (raise)))))))))
+
+(defn _iter-steps [plan]
+  (for [i s (enumerate (get plan "steps") 1)]
+    (setv text (str.strip (str (get s "text") "")))
+    (setv sub (get s "substeps"))
+    (if (isinstance sub list)
+      (setv substeps (list-comp
+                        (let [t (str.strip (str (get ss "text") ""))]
+                          (when t t))
+                        [ss sub]
+                        (and (isinstance ss dict)
+                             (isinstance (get ss "text") str))))
+      (setv substeps nil))
+    (yield [i text (if (and (seq substeps) (not (empty? substeps))) substeps nil)]))
+
+(defn _print-plan [plan fmt]
+  (setv title (get plan "title"))
+  (if (and (isinstance title str) (not= (str.strip title) ""))
+    (if (= fmt "md")
+      (print (str "# " (str.strip title) "\n"))
+      (print (str.strip title "\n")))
+    nil)
+  (for [[i text substeps] (_iter-steps plan)]
+    (if (= fmt "md")
+      (do
+        (print (str "- [ ] " text))
+        (when substeps
+          (for [ss substeps]
+            (print (str "  - [ ] " ss)))))
+      (do
+        (print (str i ". " text))
+        (when substeps
+          (for [ss-idx ss (range 0 (len substeps))]
+            (let [j (+ ss-idx 1)]
+              (print (str "   " i "." j " " (get substeps ss-idx)))))))))
+
+(defn main [argv]
+  (setv ap (argparse.ArgumentParser
+             :prog "magic_world_mlx"
+             :description "Magic World clone (terminal) powered by local MLX-LM models."))
+  (.add-argument ap "task" :nargs "*" :help "Task text. If omitted, reads stdin.")
+  (.add-argument ap "--model" :default (os.environ.get "MAGIC_WORLD_MODEL" "mlx-community/Qwen3-8B-4bit") :help "MLX model repo id (default: mlx-community/Qwen3-8B-4bit).")
+  (.add-argument ap "--spice" :type int :default 3 :choices [1 2 3 4 5] :help "Granularity 1-5.")
+  (.add-argument ap "--max-tokens" :type int :default 900 :help "Max tokens to generate.")
+  (.add-argument ap "--temp" :type float :default 0.2 :help "Sampling temperature.")
+  (.add-argument ap "--top-p" :type float :default 0.9 :help "Nucleus sampling top_p.")
+  (.add-argument ap "--seed" :type int :default nil :help "Random seed for reproducibility.")
+  (.add-argument ap "--context" :type str :default nil :help "Existing breakdowns for context.")
+  (.add-argument ap "--format" :choices ["text" "md" "json"] :default "text" :help "Output format.")
+  (.add-argument ap "--list-models" :action "store_true" :help "List cached mlx-community models and exit.")
+  (.add-argument ap "--hf-cache" :default (str HF-CACHE-DEFAULT)
+                :help (str "HuggingFace cache root (default: " HF-CACHE-DEFAULT ".)"))
+
+  (setv args (.parse_args ap argv))
+
+  (setv cache-root (.expanduser (Path args.hf_cache)))
+  (when args.list-models
+    (for [m (_guess-cached-mlx-community-models cache-root)]
+      (print m))
+    0)
+
+  (setv task (.strip (str.join " " args.task)))
+  (when (= task "")
+    (setv task (.strip (sys.stdin.read))))
+  (when (= task "")
+    (.error ap "Provide a task as arguments or via stdin."))
+
+  (setv cfg {"model" args.model
+             "spice" args.spice
+             "max-tokens" args.max_tokens
+             "temp" args.temp
+             "top-p" args.top_p
+             "seed" args.seed
+             "context" args.context})
+
+  (setv plan (_generate-plan task cfg))
+
+  (if (= args.format "json")
+    (print (json.dumps plan :indent 2 :ensure_ascii True))
+    (_print-plan plan args.format))
+  0)
+
+(if (= (len sys.argv) 0)
+  (raise (ValueError "No CLI context"))
+  (sys.exit (main (rest sys.argv))))

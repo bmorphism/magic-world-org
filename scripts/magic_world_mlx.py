@@ -434,8 +434,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("task", nargs="*", help="Task text. If omitted, reads stdin.")
     ap.add_argument(
         "--model",
-        default=os.environ.get("MAGIC_WORLD_MODEL", "mlx-community/Qwen3-8B-4bit"),
-        help="MLX model repo id (default: mlx-community/Qwen3-8B-4bit).",
+        default=os.environ.get("MAGIC_WORLD_MODEL", "mlx-community/gemma-4-26b-a4b-it-4bit"),
+        help="MLX model repo id (default: mlx-community/gemma-4-26b-a4b-it-4bit).",
     )
     ap.add_argument("--spice", type=int, default=3, choices=[1, 2, 3, 4, 5], help="Granularity 1-5.")
     ap.add_argument("--max-tokens", type=int, default=900, help="Max tokens to generate.")
